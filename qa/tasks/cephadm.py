@@ -793,7 +793,11 @@ def ceph_bootstrap(ctx, config):
             'sudo', 'chmod', '+r',
             '/etc/ceph/{}.client.admin.keyring'.format(cluster_name),
         ]
-        bootstrap_remote.run(args=cmd)
+        # license acceptance during boostrap
+        stdin = None
+        if config.get('accept_license'):
+            stdin = 'yes\n' * 10
+        bootstrap_remote.run(args=cmd, stdin=stdin)
 
         # fetch keys and configs
         log.info('Fetching config...')
@@ -834,6 +838,10 @@ def ceph_bootstrap(ctx, config):
                    ['ceph', 'orch', 'client-keyring', 'set', 'client.admin',
                     '*', '--mode', '0755'],
                    check_status=False)
+
+        if config.get('deny_call_home'):
+            _shell(ctx, cluster_name, bootstrap_remote,
+                   ['ceph', 'orch', 'deny', 'call-home-enabled'])
 
         # add other hosts
         for remote, roles in _cephadm_remotes(ctx, log_excluded=True):
