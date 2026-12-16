@@ -1,4 +1,5 @@
 import logging
+import os
 import random
 import time
 import json
@@ -38,14 +39,21 @@ class Nvmeof(Task):
 
     You can pass extra conf file to override above setup values:
 
-    overrides: 
+    overrides:
         nvmeof:
             gw_image: quay.io/ceph/nvmeof:devel
             gateway_config:
                 subsystems_count: 3
                 namespaces_count: 20
                 cli_image: quay.io/ceph/nvmeof-cli:devel
-                    
+
+    build nvmeof/nvmeof-cli images from source,
+    (note: it taking precedence over gw_image/cli_image):
+
+        - nvmeof:
+            installer: host.a
+            build_repo: https://github.com/ceph/ceph-nvmeof.git  # default
+            build_branch: wip-some-branch
     """
 
     def setup(self):
@@ -62,11 +70,15 @@ class Nvmeof(Task):
     def begin(self):
         super(Nvmeof, self).begin()
         self._set_defaults()
+        if self.build_repo or self.build_branch:
+            self.build_images()
         self.deploy_nvmeof()
         self.set_gateway_cfg()
 
     def _set_defaults(self):
         self.gateway_image = self.config.get('gw_image', 'default')
+        self.build_repo = self.config.get('build_repo')
+        self.build_branch = self.config.get('build_branch')
 
         rbd_config = self.config.get('rbd', {})
         self.rbd_poolname = rbd_config.get('pool_name', 'mypool')
@@ -90,6 +102,63 @@ class Nvmeof(Task):
         self.nvmeof_poolname = self.rbd_poolname
         if self.auto_pool_create:
             self.nvmeof_poolname = ".nvmeof"
+
+    def build_images(self):
+        """Build nvmeof/nvmeof-cli from source and copy them to every host."""
+        build_repo = self.build_repo or 'https://github.com/ceph/ceph-nvmeof.git'
+        build_branch = self.build_branch or 'devel'
+        build_dir = '/tmp/ceph-nvmeof-build'
+
+        log.info(f'[nvmeof]: building nvmeof images from {build_repo}@{build_branch}')
+
+        self.remote.run(args=[
+            'sudo', 'dnf', 'install', '-y',
+            'podman-docker', 'python3-pip', 'git', 'make'
+        ])
+        self.remote.run(args=[
+            'sudo', 'pip3', 'install', '--break-system-packages', 'podman-compose'
+        ])
+        self.remote.sh('docker compose version')
+
+        self.remote.run(args=['rm', '-rf', build_dir])
+        self.remote.run(args=[
+            'git', 'clone', '--recursive', '--depth', '1',
+            '--branch', build_branch, build_repo, build_dir
+        ])
+
+        for svc in ('spdk', 'nvmeof', 'nvmeof-cli'):
+            log.info(f'[nvmeof]: building {svc} image...')
+            self.remote.sh(f'cd {build_dir} && sudo make build SVC={svc} SPDK_TARGET_ARCH=x86-64-v2')
+
+        nvmeof_tag = self.remote.sh(
+            f'bash -c "cd {build_dir} && . .env && echo $QUAY_NVMEOF:$NVMEOF_VERSION"').strip()
+        cli_tag = self.remote.sh(
+            f'bash -c "cd {build_dir} && . .env && echo $QUAY_NVMEOFCLI:$NVMEOF_VERSION"').strip()
+        log.info(f'[nvmeof]: built images: nvmeof={nvmeof_tag}, nvmeof-cli={cli_tag}')
+
+        for image_tag in (nvmeof_tag, cli_tag):
+            self.distribute_image(image_tag)
+
+        self.gateway_image = nvmeof_tag
+        self.cli_image = cli_tag
+
+    def distribute_image(self, image_tag):
+        """Copy locally built image to all nodes in the cluster."""
+        tarball = '/tmp/' + image_tag.replace('/', '_').replace(':', '_') + '.tar'
+        self.remote.run(args=['sudo', 'podman', 'save', image_tag, '-o', tarball])
+        self.remote.run(args=['sudo', 'chmod', '644', tarball])
+        local_path = self.remote.get_file(tarball)
+        try:
+            for remote in self.ctx.cluster.remotes.keys():
+                if remote == self.remote:
+                    continue
+                log.info(f'[nvmeof]: loading {image_tag} onto {remote.shortname}')
+                remote.put_file(local_path, tarball)
+                remote.run(args=['sudo', 'podman', 'load', '-i', tarball])
+                remote.run(args=['rm', '-f', tarball])
+        finally:
+            os.remove(local_path)
+            self.remote.run(args=['sudo', 'rm', '-f', tarball])
 
     def deploy_nvmeof(self):
         """

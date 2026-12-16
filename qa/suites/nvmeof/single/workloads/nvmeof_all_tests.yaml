@@ -5,6 +5,8 @@ tasks:
 - nvmeof:
     installer: host.a
     gw_image: default # "default" is the image cephadm defaults to; change to test specific nvmeof images, example "latest"
+    build_repo: https://github.com/ceph/ceph-nvmeof.git
+    build_branch: devel
     rbd:
       pool_name: mypool
       image_name_prefix: myimage
