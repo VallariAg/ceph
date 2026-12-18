@@ -33,7 +33,7 @@ assert_fails() {
 
 # Keep in sync with redeploy_and_wait() in qa/tasks/nvmeof.py
 redeploy_and_wait() {
-    local service=$1 before total redeployed i
+    local service=$1 iters=${2:-180} before total redeployed i
     before=$(ceph orch ps --service-name "$service" --refresh --format json |
         jq -c 'map({(.daemon_name): .started}) | add')
     total=$(echo "$before" | jq 'length')
@@ -41,7 +41,7 @@ redeploy_and_wait() {
     echo "[nvmeof.redeploy_and_wait] redeploying $total gateways in $service"
     ceph orch redeploy "$service"
 
-    for ((i=1; i<=180; i++)); do
+    for ((i=1; i<=iters; i++)); do
         redeployed=$(ceph orch ps --service-name "$service" --refresh --format json |
             jq --argjson before "$before" '[.[] | .daemon_name as $name | select(
                 ($before | has($name))

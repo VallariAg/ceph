@@ -7,6 +7,22 @@ source "$(dirname "$0")/nvmeof_helpers.sh"
 # install yq
 wget https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -O /tmp/yq && chmod +x /tmp/yq
 
+# MTLS_BUG repro: report plain reconfigs (instead of redeploy) since $1 and gateways that are down
+check_mtls_bug() {
+    local since=$1 where=$2 log d
+    log=$(ceph log last 10000 info cephadm | awk -v since="$since" '$1 >= since')
+    for d in $(echo "$log" | grep -F 'chose new action reconfig (was )' | grep -oE 'nvmeof\.[^ ]+' | sort -u); do
+        echo "MTLS_BUG: $where: cephadm chose a plain reconfig (not redeploy) for $d"
+        echo "$log" | grep -qF "Deploying daemon $d " ||
+            echo "MTLS_BUG: $where: $d was not redeployed since $since, so /certs/mtls is not mounted"
+    done
+    ceph orch ps --service-name nvmeof.mypool.mygroup0 --refresh > /dev/null
+    sleep 15
+    ceph orch ps --service-name nvmeof.mypool.mygroup0 --format json |
+        jq -r '.[] | select(.status_desc != "running") | "\(.daemon_name) is \(.status_desc)"' |
+        sed "s/^/MTLS_BUG: $where: gateway /"
+}
+
 # CASE 1: certs in spec file (server/client + root CA)
 echo "[nvmeof.mtls] Starting test with certs in spec file (server/client + root CA)"
 
@@ -22,8 +38,13 @@ cp /tmp/gw-conf-original.yaml /tmp/gw-conf-without-mtls.yaml
 sudo /tmp/yq '.spec.enable_auth=false' -i /tmp/gw-conf-without-mtls.yaml
 
 # deploy mtls
-cat /tmp/gw-conf-with-mtls.yaml 
+cat /tmp/gw-conf-with-mtls.yaml
+since=$(date -u +%Y-%m-%dT%H:%M:%S)
 ceph orch apply -i /tmp/gw-conf-with-mtls.yaml
+# MTLS_BUG repro (bug 1): let cephadm act on the spec alone. A plain reconfig crashes
+# a gateway, which hits systemd's start limit after ~65s. The redeploy below recovers it.
+sleep 90
+check_mtls_bug "$since" "case1 apply only"
 redeploy_and_wait nvmeof.mypool.mygroup0
 
 # check certs/keys
@@ -60,6 +81,21 @@ do
 done
 
 echo "[nvmeof.mtls] TEST PASSED with certs in spec file (server/client + root CA)"
+
+# MTLS_BUG repro (bug 2): apply the inline-cert spec again and send the redeploy while
+# cephadm is reconfiguring a gateway, so the scheduled redeploy gets cleared.
+since=$(date -u +%Y-%m-%dT%H:%M:%S)
+ceph orch apply -i /tmp/gw-conf-with-mtls.yaml
+sleep 3
+lost=0
+redeploy_and_wait nvmeof.mypool.mygroup0 60 || lost=1
+check_mtls_bug "$since" "case1 apply+redeploy"
+if [ "$lost" -eq 1 ]; then
+    echo "MTLS_BUG: case1 apply+redeploy: redeploy did not finish in 10 min (lost redeploy)"
+    redeploy_and_wait nvmeof.mypool.mygroup0
+fi
+ceph orch apply -i /tmp/gw-conf-without-mtls.yaml
+redeploy_and_wait nvmeof.mypool.mygroup0
 
 
 # CASE 2: cephadm-signed cert (enable_auth=true, no certs)

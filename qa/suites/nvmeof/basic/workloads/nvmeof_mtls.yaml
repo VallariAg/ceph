@@ -40,7 +40,7 @@ tasks:
 
 - workunit:
     no_coverage_and_limits: true
-    timeout: 30m
+    timeout: 60m
     clients:
       client.0:
         - nvmeof/mtls_test.sh
